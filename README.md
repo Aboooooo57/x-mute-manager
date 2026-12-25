@@ -24,6 +24,19 @@ This is an unofficial tool and isn't connected to X. It works by clicking throug
 
 If the link only shows code, choose **Create a new script** in Tampermonkey, replace everything in the editor with that code, and save.
 
+### Android
+
+Chrome on Android can't run userscripts and the X app can't be changed, so use Firefox. X keeps muted words on your account, so what you save in Firefox also applies in the X app.
+
+1. Install [Firefox for Android](https://play.google.com/store/apps/details?id=org.mozilla.firefox).
+2. In Firefox, open the [Tampermonkey add-on page](https://addons.mozilla.org/android/addon/tampermonkey/) and add it.
+3. In Firefox, open the **[install link](https://raw.githubusercontent.com/Aboooooo57/x-mute-manager/main/x-mute-manager.user.js)** and tap **Install**.
+4. In Firefox, type `x.com/settings/muted_keywords` in the address bar and sign in. The blue **Muted words** button is at the bottom left.
+
+If the X app opens instead, turn off opening links in apps in Firefox's settings.
+
+Keep Firefox open and on screen while it saves. If your phone closes the page, open it again and tap **Check changes**: it picks up only what's left.
+
 ### Use it once, without installing
 
 1. Open [x.com](https://x.com) and sign in.
@@ -68,5 +81,5 @@ The script has no server and sends your words only to X. It doesn't read your pa
 
 - **Speed:** in our use, X accepted about 29 new words every 15 minutes, so long lists take a while.
 - **Expired mutes:** X keeps them in the list. The script points them out when X is set to English, but you have to renew them on X.
-- **Testing:** loading words and filling in the form were checked on x.com in December 2026. Removing words, and the countdown, were checked only on a mock copy of the page, so try removing one word first.
+- **Testing:** loading words and filling in the form were checked on x.com in December 2026. Removing words, the countdown and the phone layout were checked only on a mock copy of the page, and not yet on an Android phone, so start with one or two words.
 - **Page changes:** the script depends on how X's settings pages are built and may stop working if X changes them.

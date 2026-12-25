@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Mute Words Manager
 // @namespace    https://github.com/Aboooooo57/x-mute-manager
-// @version      1.0
+// @version      1.1
 // @description  Edit the muted words of the signed-in X account as a simple list.
 // @match        https://x.com/*
 // @run-at       document-start
@@ -34,10 +34,15 @@
   }
 
   // ---- Watch X's own replies, to tell "saved" from "rate limited" ----
+  // Some browsers keep scripts apart from the page, so replies can't be seen there.
+  // Then the page itself is the only sign: it moves on when a word is saved.
   let reply = null;
+  let canSeeReplies = false;
   const note = (url, status, reset) => {
     const m = /mutes\/keywords\/(create|destroy)/.exec(String(url));
-    if (m) reply = { action: m[1], status, reset: Number(reset) || 0 };
+    if (!m) return;
+    canSeeReplies = true;
+    reply = { action: m[1], status, reset: Number(reset) || 0 };
   };
   const xhrOpen = XMLHttpRequest.prototype.open;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
@@ -71,14 +76,16 @@
   // Reads the words muted on the profile right now.
   async function read() {
     go(LIST);
-    const ready = await until(() => document.querySelector(`main a[href="${ADD}"]`));
+    const loading = () => document.querySelector('main [role="progressbar"]');
+    const ready = await until(() => location.pathname === LIST && !loading()
+      && (rows().length || document.querySelector(`a[href="${ADD}"]`)), 30000);
     if (!ready) throw new Error("Couldn't open X's muted words page. Are you signed in?");
     let last = -1;
     let stable = 0;
     for (let i = 0; i < 40 && stable < 4; i++) {
       await sleep(400);
       const n = rows().length;
-      stable = n === last ? stable + 1 : 0;
+      stable = n === last && !loading() ? stable + 1 : 0;
       last = n;
     }
     return rows().map(({ word, status }) => ({ word, status }));
@@ -92,6 +99,10 @@
     }
     return { error: `X refused it (${reply.status || 'no connection'})` };
   };
+
+  const noAnswer = () => (canSeeReplies
+    ? { error: 'no answer from X' }
+    : { wait: RATE_LIMIT_FALLBACK_MS, guess: true, error: 'X did not save it' });
 
   async function add(word, { from, duration }) {
     // Leave and reopen the form so nothing from the last word is left in it.
@@ -120,7 +131,7 @@
     save.click();
     await until(() => reply?.action === 'create' || location.pathname === LIST);
     if (reply?.action !== 'create') await until(() => reply?.action === 'create', 1000);
-    if (!reply) return location.pathname === LIST ? { ok: true } : { error: 'no answer from X' };
+    if (!reply) return location.pathname === LIST ? { ok: true } : noAnswer();
     const r = result();
     if (r.ok) await until(() => location.pathname === LIST, 4000);
     return r;
@@ -130,10 +141,13 @@
     go(LIST);
     const row = await until(() => rows().find((r) => key(r.word) === key(word)));
     if (!row) return { error: 'not found in the list' };
+    const label = row.button.getAttribute('aria-label');
+    const gone = () => !row.button.isConnected || row.button.getAttribute('aria-label') !== label;
     reply = null;
     row.button.click();
-    await until(() => reply?.action === 'destroy');
-    return reply ? result() : { error: 'no answer from X' };
+    await until(() => reply?.action === 'destroy' || (!canSeeReplies && gone()));
+    if (reply) return result();
+    return gone() ? { ok: true } : noAnswer();
   }
 
   // ---- Panel ----
@@ -149,7 +163,7 @@
     borderRadius: '8px', padding: '6px 8px', boxSizing: 'border-box',
   };
   const button = (text, onclick, main) => el('button', {
-    font: FONT, fontWeight: '600', cursor: 'pointer', padding: '7px 14px', borderRadius: '99px',
+    font: FONT, fontWeight: '600', cursor: 'pointer', padding: '0 16px', minHeight: '38px', borderRadius: '99px',
     border: '1px solid ' + (main ? '#1d9bf0' : '#536471'),
     background: main ? '#1d9bf0' : 'transparent', color: '#fff',
   }, { textContent: text, onclick, type: 'button' });
@@ -221,6 +235,8 @@
   function refresh() {
     for (const b of [loadBtn, openBtn, saveBtn, checkBtn, applyBtn, box, from, duration, prune]) b.disabled = running;
     const work = plan && plan.add.length + plan.remove.length;
+    // While it works, show only the progress: on a phone the rest would cover X.
+    for (const part of [tools, box, options, pruneRow]) part.style.display = running ? 'none' : 'flex';
     checkBtn.style.display = running || work ? 'none' : '';
     applyBtn.style.display = !running && work ? '' : 'none';
     stopBtn.style.display = running ? '' : 'none';
@@ -266,20 +282,38 @@
   }
 
   async function apply() {
-    const options = { from: Number(from.value), duration: Number(duration.value) };
+    // A phone that falls asleep pauses the page, so ask to keep the screen on.
+    let awake = null;
+    const keepAwake = async () => {
+      if (document.visibilityState !== 'visible') return;
+      try { awake = await navigator.wakeLock?.request('screen'); } catch { /* still works, just may pause */ }
+    };
+    await keepAwake();
+    document.addEventListener('visibilitychange', keepAwake);
+    try { await applyAll(); } finally {
+      document.removeEventListener('visibilitychange', keepAwake);
+      awake?.release().catch(() => {});
+    }
+  }
+
+  async function applyAll() {
+    const settings = { from: Number(from.value), duration: Number(duration.value) };
     const jobs = [
-      ...plan.add.map((w) => ['Added', w, () => add(w, options)]),
+      ...plan.add.map((w) => ['Added', w, () => add(w, settings)]),
       ...plan.remove.map((w) => ['Removed', w, () => remove(w)]),
     ];
     plan = null;
     const failed = [];
     let done = 0;
     let inARow = 0;
+    let waitedFor = null;
     for (let i = 0; i < jobs.length && !stopped; i++) {
       const [verb, word, job] = jobs[i];
       say(`${i + 1} of ${jobs.length}: ${word}`);
       const r = await job();
-      if (r.wait) {
+      // A guessed limit is waited out once per word; after that it counts as not saved.
+      if (r.wait && !(r.guess && waitedFor === word)) {
+        waitedFor = word;
         const end = Date.now() + r.wait;
         while (Date.now() < end && !stopped) {
           const s = Math.ceil((end - Date.now()) / 1000);
@@ -300,23 +334,47 @@
       + (done < jobs.length ? '\nPress Check changes to see what is left.' : ''));
   }
 
+  const tools = row(loadBtn, openBtn, saveBtn);
+  const options = row(from, duration);
+  const pruneRow = el('label', { display: 'flex', gap: '10px', alignItems: 'center', cursor: 'pointer', minHeight: '32px' }, {},
+    prune, "Also remove words that aren't in this list");
   const panel = el('div', {
-    position: 'fixed', right: '16px', bottom: '16px', zIndex: '2147483647', width: '360px',
-    maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100vh - 32px)', overflow: 'auto',
+    position: 'fixed', zIndex: '2147483647', overflow: 'auto',
     boxSizing: 'border-box', padding: '14px', display: 'none', flexDirection: 'column', gap: '10px',
     font: FONT, color: '#e7e9ea', background: '#16181c', border: '1px solid #2f3336',
-    borderRadius: '14px', direction: 'ltr', textAlign: 'left',
+    direction: 'ltr', textAlign: 'left',
   }, {},
     row(el('strong', { flex: '1', fontSize: '16px' }, { textContent: 'Muted words' }),
       button('Close', () => { opened = false; show(); })),
-    row(loadBtn, openBtn, saveBtn), box, row(from, duration),
-    el('label', { display: 'flex', gap: '8px', alignItems: 'center', cursor: 'pointer' }, {},
-      prune, "Also remove words that aren't in this list"),
-    status, row(checkBtn, applyBtn, stopBtn), file);
+    tools, box, options, pruneRow, status, row(checkBtn, applyBtn, stopBtn), file);
 
   let opened = false;
   const launcher = button('Muted words', () => { opened = true; show(); }, true);
-  Object.assign(launcher.style, { position: 'fixed', right: '16px', bottom: '16px', zIndex: '2147483647', display: 'none' });
+  Object.assign(launcher.style, { position: 'fixed', zIndex: '2147483647', display: 'none' });
+
+  // On a phone: a sheet across the bottom, with larger text and buttons.
+  function layout() {
+    const phone = window.innerWidth <= 600;
+    const size = phone ? '16px' : '14px';
+    Object.assign(panel.style, phone
+      ? { left: '0', right: '0', bottom: '0', width: 'auto', borderRadius: '16px 16px 0 0' }
+      : { left: 'auto', right: '16px', bottom: '16px', width: '360px', borderRadius: '14px' });
+    panel.style.maxHeight = `${window.innerHeight - (phone ? 48 : 32)}px`;
+    panel.style.fontSize = size;
+    for (const f of panel.querySelectorAll('button, select, textarea')) {
+      f.style.fontSize = size;
+      if (f.tagName !== 'TEXTAREA') f.style.minHeight = phone ? '44px' : '38px';
+    }
+    for (const b of tools.children) {
+      Object.assign(b.style, { flex: phone ? '1' : '', padding: phone ? '0 6px' : '0 16px', whiteSpace: 'nowrap' });
+    }
+    box.style.height = phone ? '30vh' : '210px';
+    // Above X's own bottom bar, and clear of its Post button.
+    Object.assign(launcher.style, phone
+      ? { left: '16px', right: 'auto', bottom: '72px', minHeight: '44px', fontSize: '16px' }
+      : { left: 'auto', right: '16px', bottom: '16px', minHeight: '38px', fontSize: '14px' });
+  }
+  window.addEventListener('resize', layout);
 
   // The launcher only shows on X's settings pages, so it stays out of the way.
   function show() {
@@ -327,6 +385,7 @@
   }
 
   try { box.value = localStorage.getItem(DRAFT) || ''; } catch { /* not essential */ }
+  layout();
   refresh();
   setInterval(show, 700);
   window.xMuteManager = { open() { opened = true; show(); }, read, add, remove };
