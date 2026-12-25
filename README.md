@@ -10,7 +10,7 @@ It's a single userscript that adds a **Muted words** panel to X. You can:
 - see exactly what will change before anything is saved
 - save your list as a `.txt` file to back it up or share it
 
-When X limits how fast you can add words, the script counts down and then continues by itself.
+It works slowly on purpose, so it doesn't flood X with requests. See [Limits](#limits).
 
 ## Before you use it
 
@@ -59,6 +59,20 @@ Deleting a line doesn't unmute the word by default. To unmute words that aren't 
 
 Click **Load from X**, then **Save .txt** first, so you have a backup.
 
+## Limits
+
+The script stays well under the pace X allows. These limits are built in and count both added and removed words:
+
+- at least 5 seconds between changes
+- at most 15 changes every 15 minutes
+- at most 100 changes in 24 hours
+- if X asks it to slow down, it waits as long as X says; the second time in one run, it stops
+- after 3 failures in a row, it stops
+
+The count is kept in your browser, so reloading the page doesn't reset it. Please don't raise the limits: they protect your account and X.
+
+These limits don't make the script allowed under X's rules. They only keep it gentle.
+
 ## Word lists
 
 One word or phrase per line. Hashtags work, and lines starting with `//` are ignored.
@@ -75,11 +89,11 @@ See [`examples/spoilers.txt`](examples/spoilers.txt) for a small sample list.
 
 ## Privacy
 
-The script has no server and sends your words only to X. It doesn't read your password. Your unsaved list is kept in your browser's local storage for x.com.
+The script has no server and sends your words only to X. It doesn't read your password. Your unsaved list and the times of recent changes are kept in your browser's local storage for x.com.
 
 ## Known limits
 
-- **Speed:** in our use, X accepted about 29 new words every 15 minutes, so long lists take a while.
+- **Speed:** 50 words take about 50 minutes because of the limits above. In our use, X itself accepted about 29 new words every 15 minutes.
 - **Expired mutes:** X keeps them in the list. The script points them out when X is set to English, but you have to renew them on X.
-- **Testing:** loading words and filling in the form were checked on x.com in December 2026. Removing words, the countdown and the phone layout were checked only on a mock copy of the page, and not yet on an Android phone, so start with one or two words.
+- **Testing:** loading words and filling in the form were checked on x.com in December 2026. Removing words, the limits and the phone layout were checked only on a mock copy of the page, and not yet on an Android phone, so start with one or two words.
 - **Page changes:** the script depends on how X's settings pages are built and may stop working if X changes them.

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X Mute Words Manager
 // @namespace    https://github.com/Aboooooo57/x-mute-manager
-// @version      1.1
+// @version      1.2
 // @description  Edit the muted words of the signed-in X account as a simple list.
 // @match        https://x.com/*
 // @run-at       document-start
@@ -19,7 +19,15 @@
   const LIST = '/settings/muted_keywords';
   const ADD = '/settings/add_muted_keyword';
   const DRAFT = 'xMuteManager.draft';
+  const HISTORY = 'xMuteManager.history';
   const RATE_LIMIT_FALLBACK_MS = 15 * 60 * 1000;
+
+  // Go easy on X: stay well under the pace it allows. Please don't raise these.
+  const GAP_MS = 5000; // pause between changes
+  const WINDOW_MS = 15 * 60 * 1000;
+  const MAX_PER_WINDOW = 15;
+  const MAX_PER_DAY = 100;
+  const MAX_SLOW_DOWNS = 2; // stop for good once X has said "slow down" this often in one run
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const key = (w) => w.trim().toLowerCase();
@@ -32,6 +40,31 @@
     }
     return null;
   }
+
+  // ---- Our own limits, remembered across reloads and tabs ----
+  let attempts = [];
+  function recent() {
+    try { attempts = JSON.parse(localStorage.getItem(HISTORY)) || attempts; } catch { /* keep our own copy */ }
+    const now = Date.now();
+    attempts = attempts.filter((t) => t <= now && t > now - 24 * 60 * 60 * 1000);
+    return attempts;
+  }
+  function record() {
+    attempts = [...recent(), Date.now()];
+    try { localStorage.setItem(HISTORY, JSON.stringify(attempts)); } catch { /* keep our own copy */ }
+  }
+  // How long to wait before the next change is allowed, in ms.
+  function pause() {
+    const all = recent();
+    const now = Date.now();
+    const inWindow = all.filter((t) => t > now - WINDOW_MS);
+    return Math.max(
+      0,
+      all.length ? all[all.length - 1] + GAP_MS - now : 0,
+      inWindow.length >= MAX_PER_WINDOW ? inWindow[inWindow.length - MAX_PER_WINDOW] + WINDOW_MS - now : 0,
+    );
+  }
+  const leftToday = () => Math.max(0, MAX_PER_DAY - recent().length);
 
   // ---- Watch X's own replies, to tell "saved" from "rate limited" ----
   // Some browsers keep scripts apart from the page, so replies can't be seen there.
@@ -102,7 +135,7 @@
 
   const noAnswer = () => (canSeeReplies
     ? { error: 'no answer from X' }
-    : { wait: RATE_LIMIT_FALLBACK_MS, guess: true, error: 'X did not save it' });
+    : { wait: RATE_LIMIT_FALLBACK_MS });
 
   async function add(word, { from, duration }) {
     // Leave and reopen the form so nothing from the last word is left in it.
@@ -277,7 +310,16 @@
     // X keeps expired words in its list and only labels them; the label is readable in English only.
     const expired = now.filter((w) => /^expired$/i.test(w.status) && wanted.has(key(w.word))).map((w) => w.word);
     if (expired.length) lines.push(`Expired, so not muted now (${expired.length}): ${expired.join(' | ')}\nOpen these on X to renew them.`);
-    if (!plan.add.length && !plan.remove.length) lines.push('Nothing to change.');
+    const total = plan.add.length + plan.remove.length;
+    if (!total) lines.push('Nothing to change.');
+    else {
+      const now = Math.min(total, leftToday());
+      const minutes = Math.ceil((Math.floor(Math.max(0, now - 1) / MAX_PER_WINDOW) * WINDOW_MS
+        + (now % MAX_PER_WINDOW || MAX_PER_WINDOW) * (GAP_MS + 2000)) / 60000);
+      if (now) lines.push(`Takes about ${minutes} min, at a pace that goes easy on X.`);
+      if (!now) lines.push(`Today's limit of ${MAX_PER_DAY} changes is used up. Come back tomorrow.`);
+      else if (now < total) lines.push(`Daily limit: ${now} of these can be done today, the rest later.`);
+    }
     say(lines.join('\n'));
   }
 
@@ -306,30 +348,42 @@
     const failed = [];
     let done = 0;
     let inARow = 0;
-    let waitedFor = null;
+    let slowDowns = 0;
+    let finishedAt = 0;
+    let ended = '';
+    const countdown = async (ms, why) => {
+      const end = Date.now() + ms;
+      while (Date.now() < end && !stopped) {
+        const s = Math.ceil((end - Date.now()) / 1000);
+        if (ms > GAP_MS) {
+          say(`${done} of ${jobs.length} done. ${why}\n`
+            + `Continuing in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}. Keep this tab open.`);
+        }
+        await sleep(250);
+      }
+    };
     for (let i = 0; i < jobs.length && !stopped; i++) {
       const [verb, word, job] = jobs[i];
+      if (!leftToday()) { ended = `Reached the daily limit of ${MAX_PER_DAY} changes. Come back tomorrow for the rest.`; break; }
+      await countdown(Math.max(pause(), finishedAt + GAP_MS - Date.now()), 'Taking a break to go easy on X.');
+      if (stopped) break;
       say(`${i + 1} of ${jobs.length}: ${word}`);
+      record();
       const r = await job();
-      // A guessed limit is waited out once per word; after that it counts as not saved.
-      if (r.wait && !(r.guess && waitedFor === word)) {
-        waitedFor = word;
-        const end = Date.now() + r.wait;
-        while (Date.now() < end && !stopped) {
-          const s = Math.ceil((end - Date.now()) / 1000);
-          say(`${done} of ${jobs.length} done. X limits how fast you can do this.\n`
-            + `Continuing in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}. Keep this tab open.`);
-          await sleep(500);
-        }
+      finishedAt = Date.now();
+      if (r.wait) {
+        slowDowns++;
+        if (slowDowns >= MAX_SLOW_DOWNS) { ended = 'X asked to slow down again, so this run has ended. Try again in a few hours.'; break; }
+        await countdown(r.wait, 'X asked to slow down.');
         i--; // same word again
         continue;
       }
       if (r.ok) { done++; inARow = 0; console.info(`[X Mute] ${verb}: ${word}`); }
       else { failed.push(`${word}: ${r.error}`); inARow++; }
-      if (inARow === 3) { failed.push('Stopped after 3 failures in a row.'); break; }
-      await sleep(400);
+      if (inARow === 3) { ended = 'Ended after 3 failures in a row.'; break; }
     }
-    say(`${stopped ? 'Stopped' : 'Finished'}: ${done} of ${jobs.length} changes saved.`
+    say(`${stopped ? 'Stopped' : ended ? 'Ended early' : 'Finished'}: ${done} of ${jobs.length} changes saved.`
+      + (ended ? `\n${ended}` : '')
       + (failed.length ? `\nNot saved:\n${failed.join('\n')}` : '')
       + (done < jobs.length ? '\nPress Check changes to see what is left.' : ''));
   }
@@ -388,7 +442,7 @@
   layout();
   refresh();
   setInterval(show, 700);
-  window.xMuteManager = { open() { opened = true; show(); }, read, add, remove };
+  window.xMuteManager = { open() { opened = true; show(); } };
   // Pasted into the console: open straight away. Installed: wait for the button.
   if (document.readyState === 'complete') window.xMuteManager.open();
 })();
