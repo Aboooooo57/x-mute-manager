@@ -85,7 +85,10 @@ season finale
 
 X matches whole words, not parts of words, so add each form you want to hide. In Persian, add both spellings of words that can use a half-space, such as `می‌خواهم` and `می خواهم`.
 
-See [`examples/spoilers.txt`](examples/spoilers.txt) for a small sample list.
+Ready-made lists you can load with **Open .txt**:
+
+- [`examples/spoilers.txt`](examples/spoilers.txt): a small sample.
+- [`examples/persian-upsetting-words.txt`](examples/persian-upsetting-words.txt): 87 words and phrases about breakups, loneliness, grief, suicide and sexual violence. Mostly Persian, some English.
 
 ## Privacy
 
