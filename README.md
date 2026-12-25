@@ -19,9 +19,10 @@ This is an unofficial tool and isn't connected to X. It works by clicking throug
 ## Install
 
 1. Install [Tampermonkey](https://www.tampermonkey.net/). In Chrome, open the extension's details and turn on **Allow user scripts**.
-2. In Tampermonkey, choose **Create a new script**.
-3. Replace everything in the editor with the contents of [`x-mute-manager.user.js`](x-mute-manager.user.js) and save.
-4. Reload X and open **Settings**. The blue **Muted words** button is at the bottom right.
+2. Open the **[install link](https://raw.githubusercontent.com/Aboooooo57/x-mute-manager/main/x-mute-manager.user.js)** and click **Install** when Tampermonkey asks.
+3. Reload X and open **Settings**. The blue **Muted words** button is at the bottom right.
+
+If the link only shows code, choose **Create a new script** in Tampermonkey, replace everything in the editor with that code, and save.
 
 ### Use it once, without installing
 
