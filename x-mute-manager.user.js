@@ -1,0 +1,335 @@
+// ==UserScript==
+// @name         X Mute Words Manager
+// @namespace    https://github.com/Aboooooo57/x-mute-manager
+// @version      1.0
+// @description  Edit the muted words of the signed-in X account as a simple list.
+// @match        https://x.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+
+// Works on whichever account is signed in. It clicks through X's own settings
+// pages, sends nothing anywhere else, and never touches your password.
+// Word list format: one word or phrase per line. Lines starting with // are ignored.
+
+(() => {
+  'use strict';
+  if (window.xMuteManager) { window.xMuteManager.open(); return; }
+
+  const LIST = '/settings/muted_keywords';
+  const ADD = '/settings/add_muted_keyword';
+  const DRAFT = 'xMuteManager.draft';
+  const RATE_LIMIT_FALLBACK_MS = 15 * 60 * 1000;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const key = (w) => w.trim().toLowerCase();
+  async function until(fn, ms = 10000) {
+    const end = Date.now() + ms;
+    while (Date.now() < end) {
+      const v = fn();
+      if (v) return v;
+      await sleep(150);
+    }
+    return null;
+  }
+
+  // ---- Watch X's own replies, to tell "saved" from "rate limited" ----
+  let reply = null;
+  const note = (url, status, reset) => {
+    const m = /mutes\/keywords\/(create|destroy)/.exec(String(url));
+    if (m) reply = { action: m[1], status, reset: Number(reset) || 0 };
+  };
+  const xhrOpen = XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+    if (/mutes\/keywords\/(create|destroy)/.test(String(url))) {
+      this.addEventListener('loadend', () =>
+        note(url, this.status, this.getResponseHeader('x-rate-limit-reset')));
+    }
+    return xhrOpen.call(this, method, url, ...rest);
+  };
+  const realFetch = window.fetch;
+  window.fetch = async function (input, init) {
+    const res = await realFetch.call(this, input, init);
+    note(input?.url || input, res.status, res.headers.get('x-rate-limit-reset'));
+    return res;
+  };
+
+  // ---- Driving X's settings pages ----
+  function go(path) {
+    if (location.pathname === path) return;
+    history.pushState({}, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }
+  const rows = () => [...document.querySelectorAll('main div[role="link"]')]
+    .filter((r) => r.querySelector('button'))
+    .map((r) => {
+      const lines = r.innerText.split('\n').map((s) => s.trim()).filter(Boolean);
+      return { word: lines[0], status: lines[1] || '', button: r.querySelector('button') };
+    })
+    .filter((r) => r.word);
+
+  // Reads the words muted on the profile right now.
+  async function read() {
+    go(LIST);
+    const ready = await until(() => document.querySelector(`main a[href="${ADD}"]`));
+    if (!ready) throw new Error("Couldn't open X's muted words page. Are you signed in?");
+    let last = -1;
+    let stable = 0;
+    for (let i = 0; i < 40 && stable < 4; i++) {
+      await sleep(400);
+      const n = rows().length;
+      stable = n === last ? stable + 1 : 0;
+      last = n;
+    }
+    return rows().map(({ word, status }) => ({ word, status }));
+  }
+
+  const result = () => {
+    if (reply.status >= 200 && reply.status < 300) return { ok: true };
+    if (reply.status === 429) {
+      const ms = reply.reset ? reply.reset * 1000 - Date.now() + 3000 : RATE_LIMIT_FALLBACK_MS;
+      return { wait: Math.max(ms, 3000) };
+    }
+    return { error: `X refused it (${reply.status || 'no connection'})` };
+  };
+
+  async function add(word, { from, duration }) {
+    // Leave and reopen the form so nothing from the last word is left in it.
+    if (location.pathname === ADD) { go(LIST); await sleep(500); }
+    go(ADD);
+    const input = await until(() => document.querySelector('input[name="keyword"]'));
+    if (!input) return { error: "the form didn't open" };
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, word);
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+
+    const pick = async (name, index) => {
+      const radio = () => document.querySelectorAll(`input[name="${name}"]`)[index];
+      if (radio() && !radio().checked) (radio().closest('label') || radio()).click();
+      return until(() => radio()?.checked, 2000);
+    };
+    if (!(await pick('mute_notifications_option', from)) || !(await pick('time_duration', duration))) {
+      return { error: "the options couldn't be set" };
+    }
+    const save = await until(() => {
+      const b = document.querySelector('[data-testid="settingsDetailSave"]');
+      return b && !b.disabled && b.getAttribute('aria-disabled') !== 'true' ? b : null;
+    }, 3000);
+    if (!save) return { error: 'X did not accept this word' };
+
+    reply = null;
+    save.click();
+    await until(() => reply?.action === 'create' || location.pathname === LIST);
+    if (reply?.action !== 'create') await until(() => reply?.action === 'create', 1000);
+    if (!reply) return location.pathname === LIST ? { ok: true } : { error: 'no answer from X' };
+    const r = result();
+    if (r.ok) await until(() => location.pathname === LIST, 4000);
+    return r;
+  }
+
+  async function remove(word) {
+    go(LIST);
+    const row = await until(() => rows().find((r) => key(r.word) === key(word)));
+    if (!row) return { error: 'not found in the list' };
+    reply = null;
+    row.button.click();
+    await until(() => reply?.action === 'destroy');
+    return reply ? result() : { error: 'no answer from X' };
+  }
+
+  // ---- Panel ----
+  const el = (tag, style, props = {}, ...children) => {
+    const node = Object.assign(document.createElement(tag), props);
+    Object.assign(node.style, style);
+    node.append(...children);
+    return node;
+  };
+  const FONT = '14px/1.45 system-ui, -apple-system, sans-serif';
+  const FIELD = {
+    font: FONT, color: '#e7e9ea', background: '#000', border: '1px solid #536471',
+    borderRadius: '8px', padding: '6px 8px', boxSizing: 'border-box',
+  };
+  const button = (text, onclick, main) => el('button', {
+    font: FONT, fontWeight: '600', cursor: 'pointer', padding: '7px 14px', borderRadius: '99px',
+    border: '1px solid ' + (main ? '#1d9bf0' : '#536471'),
+    background: main ? '#1d9bf0' : 'transparent', color: '#fff',
+  }, { textContent: text, onclick, type: 'button' });
+  const select = (options) => {
+    const s = el('select', { ...FIELD, flex: '1', minWidth: '0' });
+    options.forEach((t, i) => s.append(new Option(t, i)));
+    return s;
+  };
+  const row = (...c) => el('div', { display: 'flex', gap: '8px', flexWrap: 'wrap', alignItems: 'center' }, {}, ...c);
+
+  const box = el('textarea', {
+    ...FIELD, width: '100%', height: '210px', resize: 'vertical', unicodeBidi: 'plaintext',
+  }, { placeholder: 'One word or phrase per line', spellcheck: false });
+  box.setAttribute('aria-label', 'Words to mute, one per line');
+  const from = select(['From anyone', "Only people I don't follow"]);
+  const duration = select(['Forever', '24 hours', '7 days', '30 days']);
+  from.setAttribute('aria-label', 'Mute from');
+  duration.setAttribute('aria-label', 'How long');
+  const prune = el('input', { width: '16px', height: '16px', margin: '0' }, { type: 'checkbox' });
+  const status = el('div', { whiteSpace: 'pre-wrap', maxHeight: '150px', overflow: 'auto' }, {
+    textContent: 'Load your words from X, or paste or open a list. Then press Check changes.',
+  });
+  status.setAttribute('role', 'status');
+  const file = el('input', { display: 'none' }, { type: 'file', accept: '.txt,text/plain' });
+
+  const say = (t) => { status.textContent = t; };
+  const listed = () => {
+    const seen = new Map();
+    for (const line of box.value.split(/\r?\n/)) {
+      const w = line.replace(/^\uFEFF/, '').trim();
+      if (w && !w.startsWith('//') && !seen.has(key(w))) seen.set(key(w), w);
+    }
+    return [...seen.values()];
+  };
+  const saveDraft = () => { try { localStorage.setItem(DRAFT, box.value); } catch { /* not essential */ } };
+
+  let plan = null;
+  let running = false;
+  let stopped = false;
+
+  const loadBtn = button('Load from X', () => run(async () => {
+    say('Reading your muted words…');
+    const words = await read();
+    box.value = words.map((w) => w.word).join('\n');
+    saveDraft();
+    say(`Loaded ${words.length} words from this profile. Add or delete lines, then press Check changes.`);
+  }));
+  const openBtn = button('Open .txt', () => file.click());
+  const saveBtn = button('Save .txt', () => {
+    const a = el('a', {}, {
+      href: URL.createObjectURL(new Blob([listed().join('\n') + '\n'], { type: 'text/plain' })),
+      download: 'mute_words.txt',
+    });
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  });
+  const checkBtn = button('Check changes', () => run(check), true);
+  const applyBtn = button('Apply', () => run(apply), true);
+  const stopBtn = button('Stop', () => { stopped = true; say('Stopping after this word…'); });
+
+  file.onchange = async () => {
+    if (!file.files[0]) return;
+    box.value = await file.files[0].text();
+    file.value = '';
+    changed();
+    say(`Opened ${listed().length} words. Press Check changes.`);
+  };
+
+  function refresh() {
+    for (const b of [loadBtn, openBtn, saveBtn, checkBtn, applyBtn, box, from, duration, prune]) b.disabled = running;
+    const work = plan && plan.add.length + plan.remove.length;
+    checkBtn.style.display = running || work ? 'none' : '';
+    applyBtn.style.display = !running && work ? '' : 'none';
+    stopBtn.style.display = running ? '' : 'none';
+    if (work) {
+      applyBtn.textContent = [
+        plan.add.length && `Add ${plan.add.length}`,
+        plan.remove.length && `Remove ${plan.remove.length}`,
+      ].filter(Boolean).join(' and ');
+    }
+  }
+  function changed() { plan = null; saveDraft(); refresh(); }
+  box.oninput = changed;
+  prune.onchange = changed;
+
+  async function run(job) {
+    if (running) return;
+    running = true;
+    stopped = false;
+    refresh();
+    try { await job(); } catch (e) { plan = null; say(e.message); }
+    running = false;
+    refresh();
+  }
+
+  async function check() {
+    const want = listed();
+    if (!want.length) { say('The list is empty. Load your words from X, or paste some first.'); return; }
+    say('Comparing your list with X…');
+    const now = await read();
+    const have = new Set(now.map((w) => key(w.word)));
+    const wanted = new Set(want.map(key));
+    const extra = now.filter((w) => !wanted.has(key(w.word))).map((w) => w.word);
+    plan = { add: want.filter((w) => !have.has(key(w))), remove: prune.checked ? extra : [] };
+    const lines = [`Already on X: ${want.length - plan.add.length}.`];
+    if (plan.add.length) lines.push(`To add (${plan.add.length}): ${plan.add.join(' | ')}`);
+    if (plan.remove.length) lines.push(`To remove (${plan.remove.length}): ${plan.remove.join(' | ')}`);
+    else if (extra.length) lines.push(`On X but not in this list, left alone: ${extra.length}.`);
+    // X keeps expired words in its list and only labels them; the label is readable in English only.
+    const expired = now.filter((w) => /^expired$/i.test(w.status) && wanted.has(key(w.word))).map((w) => w.word);
+    if (expired.length) lines.push(`Expired, so not muted now (${expired.length}): ${expired.join(' | ')}\nOpen these on X to renew them.`);
+    if (!plan.add.length && !plan.remove.length) lines.push('Nothing to change.');
+    say(lines.join('\n'));
+  }
+
+  async function apply() {
+    const options = { from: Number(from.value), duration: Number(duration.value) };
+    const jobs = [
+      ...plan.add.map((w) => ['Added', w, () => add(w, options)]),
+      ...plan.remove.map((w) => ['Removed', w, () => remove(w)]),
+    ];
+    plan = null;
+    const failed = [];
+    let done = 0;
+    let inARow = 0;
+    for (let i = 0; i < jobs.length && !stopped; i++) {
+      const [verb, word, job] = jobs[i];
+      say(`${i + 1} of ${jobs.length}: ${word}`);
+      const r = await job();
+      if (r.wait) {
+        const end = Date.now() + r.wait;
+        while (Date.now() < end && !stopped) {
+          const s = Math.ceil((end - Date.now()) / 1000);
+          say(`${done} of ${jobs.length} done. X limits how fast you can do this.\n`
+            + `Continuing in ${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}. Keep this tab open.`);
+          await sleep(500);
+        }
+        i--; // same word again
+        continue;
+      }
+      if (r.ok) { done++; inARow = 0; console.info(`[X Mute] ${verb}: ${word}`); }
+      else { failed.push(`${word}: ${r.error}`); inARow++; }
+      if (inARow === 3) { failed.push('Stopped after 3 failures in a row.'); break; }
+      await sleep(400);
+    }
+    say(`${stopped ? 'Stopped' : 'Finished'}: ${done} of ${jobs.length} changes saved.`
+      + (failed.length ? `\nNot saved:\n${failed.join('\n')}` : '')
+      + (done < jobs.length ? '\nPress Check changes to see what is left.' : ''));
+  }
+
+  const panel = el('div', {
+    position: 'fixed', right: '16px', bottom: '16px', zIndex: '2147483647', width: '360px',
+    maxWidth: 'calc(100vw - 32px)', maxHeight: 'calc(100vh - 32px)', overflow: 'auto',
+    boxSizing: 'border-box', padding: '14px', display: 'none', flexDirection: 'column', gap: '10px',
+    font: FONT, color: '#e7e9ea', background: '#16181c', border: '1px solid #2f3336',
+    borderRadius: '14px', direction: 'ltr', textAlign: 'left',
+  }, {},
+    row(el('strong', { flex: '1', fontSize: '16px' }, { textContent: 'Muted words' }),
+      button('Close', () => { opened = false; show(); })),
+    row(loadBtn, openBtn, saveBtn), box, row(from, duration),
+    el('label', { display: 'flex', gap: '8px', alignItems: 'center', cursor: 'pointer' }, {},
+      prune, "Also remove words that aren't in this list"),
+    status, row(checkBtn, applyBtn, stopBtn), file);
+
+  let opened = false;
+  const launcher = button('Muted words', () => { opened = true; show(); }, true);
+  Object.assign(launcher.style, { position: 'fixed', right: '16px', bottom: '16px', zIndex: '2147483647', display: 'none' });
+
+  // The launcher only shows on X's settings pages, so it stays out of the way.
+  function show() {
+    if (!document.body) return;
+    if (!panel.isConnected) document.body.append(panel, launcher);
+    panel.style.display = opened || running ? 'flex' : 'none';
+    launcher.style.display = !opened && !running && location.pathname.startsWith('/settings') ? '' : 'none';
+  }
+
+  try { box.value = localStorage.getItem(DRAFT) || ''; } catch { /* not essential */ }
+  refresh();
+  setInterval(show, 700);
+  window.xMuteManager = { open() { opened = true; show(); }, read, add, remove };
+  // Pasted into the console: open straight away. Installed: wait for the button.
+  if (document.readyState === 'complete') window.xMuteManager.open();
+})();

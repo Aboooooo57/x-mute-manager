@@ -1,0 +1,7 @@
+// One word or phrase per line. Lines starting with // are ignored.
+spoiler
+spoilers
+season finale
+ending explained
+#spoiler
+#spoilers
